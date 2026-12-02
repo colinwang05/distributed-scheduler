@@ -1,0 +1,107 @@
+syntax = "proto3";
+
+package ds.v1;
+
+// Implemented by the scheduler. Called by clients and workers.
+service Scheduler {
+  rpc SubmitJob(SubmitJobRequest) returns (SubmitJobResponse);
+  rpc GetJobStatus(GetJobStatusRequest) returns (GetJobStatusResponse);
+  rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc ReportRunning(ReportRunningRequest) returns (ReportRunningResponse);
+  rpc ReportCompletion(ReportCompletionRequest) returns (ReportCompletionResponse);
+}
+
+// Implemented by each worker. The scheduler pushes assignments to it.
+service Worker {
+  rpc AssignJob(AssignJobRequest) returns (AssignJobResponse);
+}
+
+enum JobType {
+  JOB_TYPE_UNSPECIFIED = 0;
+  JOB_TYPE_SLEEP = 1;
+  JOB_TYPE_MATRIX_MULTIPLY = 2;
+  JOB_TYPE_SORT = 3;
+  JOB_TYPE_MONTE_CARLO = 4;
+}
+
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_PENDING = 1;
+  JOB_STATE_ASSIGNED = 2;
+  JOB_STATE_RUNNING = 3;
+  JOB_STATE_SUCCEEDED = 4;
+  JOB_STATE_FAILED = 5;
+}
+
+message Resources {
+  uint32 cpu_cores = 1;
+  uint64 memory_mb = 2;
+}
+
+message JobSpec {
+  string request_id = 1;  // set by the client; makes retried submits safe
+  JobType type = 2;
+  bytes params = 3;
+  Resources resources = 4;
+  int32 priority = 5;     // higher runs first
+  uint32 max_retries = 6;
+}
+
+message SubmitJobRequest { JobSpec spec = 1; }
+message SubmitJobResponse {
+  bool accepted = 1;
+  uint64 job_id = 2;
+  string error = 3;
+}
+
+message GetJobStatusRequest { uint64 job_id = 1; }
+message GetJobStatusResponse {
+  bool found = 1;
+  JobState state = 2;
+  uint64 attempt_id = 3;
+  string worker_id = 4;
+  uint32 retries_used = 5;
+  bytes result = 6;
+}
+
+message RegisterWorkerRequest {
+  string worker_id = 1;
+  string address = 2;     // where the scheduler can reach the Worker service
+  Resources capacity = 3;
+}
+message RegisterWorkerResponse {}
+
+message HeartbeatRequest { string worker_id = 1; }
+message HeartbeatResponse {
+  bool known = 1;         // false: cancel local jobs and register again
+}
+
+message ReportRunningRequest {
+  uint64 job_id = 1;
+  uint64 attempt_id = 2;
+}
+message ReportRunningResponse { bool accepted = 1; }
+
+enum CompletionStatus {
+  COMPLETION_STATUS_UNSPECIFIED = 0;
+  COMPLETION_STATUS_ACCEPTED = 1;
+  COMPLETION_STATUS_DUPLICATE = 2;
+  COMPLETION_STATUS_STALE = 3;
+  COMPLETION_STATUS_UNKNOWN_JOB = 4;
+}
+
+message ReportCompletionRequest {
+  uint64 job_id = 1;
+  uint64 attempt_id = 2;
+  bool success = 3;
+  bytes result = 4;
+}
+message ReportCompletionResponse { CompletionStatus status = 1; }
+
+message AssignJobRequest {
+  uint64 job_id = 1;
+  uint64 attempt_id = 2;
+  JobSpec spec = 3;
+}
+message AssignJobResponse { bool accepted = 1; }
