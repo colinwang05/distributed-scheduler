@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -18,6 +19,11 @@ struct SchedulerConfig {
   PlacementPolicy placement = PlacementPolicy::kLeastLoaded;
   Duration lease_duration{5000};
   Duration starvation_threshold{30000};
+  std::uint32_t max_worker_losses = 3;
+  // The scheduler app picks a random value at each startup. It forms the high
+  // 32 bits of every job and attempt id, so a report left over from before a
+  // restart cannot match anything issued after it.
+  std::uint32_t instance_id = 0;
 };
 
 struct SubmitResult {
@@ -25,6 +31,10 @@ struct SubmitResult {
   JobId job_id = 0;
   std::string error;
 };
+
+// Result stored on a job that the scheduler itself marks as failed.
+inline constexpr const char* kWorkerLostError = "worker lost too many times";
+inline constexpr const char* kTimeLimitError = "time limit exceeded";
 
 enum class CompletionResult { kAccepted, kDuplicate, kStale, kUnknownJob };
 
@@ -39,8 +49,8 @@ class SchedulerCore {
   // returns the original job id.
   SubmitResult submit(const JobSpec& spec);
 
-  // Registering an existing id means the worker restarted: its unfinished jobs
-  // are requeued and its capacity is reset.
+  // Registering an existing id means the worker restarted: it loses its
+  // unfinished jobs (see expire_leases) and its capacity is reset.
   void register_worker(const WorkerId& id, const Resources& capacity);
 
   // Renews the worker's leases. False if unknown or marked dead by
@@ -53,22 +63,33 @@ class SchedulerCore {
   // nothing behind it is placed.
   std::vector<Assignment> schedule();
 
-  // The assignment never reached the worker: release and requeue. Does not use
-  // up a retry. Ignored if the attempt is no longer current.
+  // The assignment never reached the worker: release and requeue. Uses up
+  // neither a retry nor a worker loss. Ignored if the attempt is no longer
+  // current, or if the job is already kRunning, which proves it did arrive.
   void assignment_failed(JobId job, AttemptId attempt);
 
-  // False if the attempt is no longer current or the job is finished.
+  // False if the attempt has been replaced or voided, or the job is finished.
+  // The worker must then cancel it.
   bool mark_running(JobId job, AttemptId attempt);
 
   // A failure requeues the job while retries remain. Repeating the report that
-  // finished a job returns kDuplicate; reports from replaced attempts return
-  // kStale. Neither changes any state.
+  // finished a job returns kDuplicate. Reports from replaced or voided attempts
+  // return kStale, including when the scheduler itself marked the job failed.
+  // Neither changes any state.
   CompletionResult complete(JobId job, AttemptId attempt, bool success,
                             const std::string& result);
 
-  // Marks workers silent for at least lease_duration as dead and requeues their
-  // unfinished jobs. Losing a worker does not use up a retry.
+  // Marks workers silent for at least lease_duration as dead. Each of their
+  // unfinished jobs gains a worker loss, not a used retry. It is requeued, or
+  // marked kFailed with kWorkerLostError once worker_losses reaches
+  // max_worker_losses.
   void expire_leases();
+
+  // Voids attempts assigned at least spec.time_limit ago and frees their
+  // resources. This counts as a failure: the job is requeued while retries
+  // remain, otherwise marked kFailed with kTimeLimitError. The worker enforces
+  // the same limit itself; this is the scheduler's backstop.
+  void enforce_time_limits();
 
   std::optional<JobStatus> status(JobId job) const;
   std::vector<WorkerInfo> workers() const;  // sorted by id, includes dead ones
@@ -78,6 +99,8 @@ class SchedulerCore {
     JobSpec spec;
     JobStatus status;
     TimePoint submitted_at{};
+    TimePoint assigned_at{};
+    AttemptId finished_by = 0;  // attempt whose report finished the job
   };
   struct WorkerRecord {
     WorkerInfo info;
@@ -92,8 +115,9 @@ class SchedulerCore {
   std::map<JobId, JobRecord> jobs_;
   std::map<WorkerId, WorkerRecord> workers_;
   std::map<std::string, JobId> request_ids_;
-  JobId next_job_id_ = 1;
-  AttemptId next_attempt_id_ = 1;
+  // Counters for the low 32 bits of ids.
+  std::uint32_t next_job_ = 1;
+  std::uint32_t next_attempt_ = 1;
 };
 
 }  // namespace ds

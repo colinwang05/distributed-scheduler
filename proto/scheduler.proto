@@ -46,6 +46,7 @@ message JobSpec {
   Resources resources = 4;
   int32 priority = 5;     // higher runs first
   uint32 max_retries = 6;
+  uint64 time_limit_ms = 7;  // per attempt; 0 means none
 }
 
 message SubmitJobRequest { JobSpec spec = 1; }
@@ -63,6 +64,7 @@ message GetJobStatusResponse {
   string worker_id = 4;
   uint32 retries_used = 5;
   bytes result = 6;
+  uint32 worker_losses = 7;
 }
 
 message RegisterWorkerRequest {

@@ -53,7 +53,8 @@ TEST_P(Simulation, InvariantsHoldAndEveryJobFinishes) {
         const auto memory = 100 + pick(2000);
         const auto priority = static_cast<int>(pick(5));
         const auto retries = pick(3);
-        const auto spec = test::job(cores, memory, priority, retries);
+        auto spec = test::job(cores, memory, priority, retries);
+        spec.time_limit = Duration(pick(2) ? 0 : 500 + pick(5000));
         const auto r = core.submit(spec);
         if (r.accepted) {
           jobs.push_back(r.job_id);
@@ -85,6 +86,7 @@ TEST_P(Simulation, InvariantsHoldAndEveryJobFinishes) {
       case 6:
         clock.advance(Duration(pick(2000)));
         core.expire_leases();
+        core.enforce_time_limits();
         break;
       case 7:
         if (pick(10) == 0) core.register_worker(names[pick(names.size())], {8, 8000});

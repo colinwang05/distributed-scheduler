@@ -40,6 +40,10 @@ void SchedulerCore::expire_leases() {
   throw NotImplemented("SchedulerCore::expire_leases");
 }
 
+void SchedulerCore::enforce_time_limits() {
+  throw NotImplemented("SchedulerCore::enforce_time_limits");
+}
+
 std::optional<JobStatus> SchedulerCore::status(JobId) const {
   throw NotImplemented("SchedulerCore::status");
 }

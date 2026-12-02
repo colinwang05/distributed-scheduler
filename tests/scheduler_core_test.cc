@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <memory>
+#include <utility>
+
 #include "ds/scheduler_core.h"
 #include "test_util.h"
 
@@ -245,6 +248,133 @@ TEST_F(SchedulerCoreTest, ReRegisteringRequeuesAndResetsCapacity) {
   EXPECT_EQ(state(id), JobState::kPending);
   EXPECT_EQ(free_cores(), 4u);
   EXPECT_EQ(core.complete(id, old.attempt_id, true, ""), CompletionResult::kStale);
+}
+
+// --- Worker losses ---------------------------------------------------------
+
+TEST_F(SchedulerCoreTest, JobThatKeepsLosingWorkersEventuallyFails) {
+  const auto id = submit(job(1));
+  Assignment last;
+  for (std::uint32_t loss = 1; loss <= 3; ++loss) {
+    add_worker("a");
+    last = schedule_one();
+    clock.advance(5000ms);
+    core.expire_leases();
+    EXPECT_EQ(core.status(id)->worker_losses, loss);
+    EXPECT_EQ(state(id), loss < 3 ? JobState::kPending : JobState::kFailed);
+  }
+  EXPECT_EQ(core.status(id)->retries_used, 0u);
+  EXPECT_EQ(core.status(id)->result, kWorkerLostError);
+  add_worker("a");
+  EXPECT_TRUE(core.schedule().empty());
+  EXPECT_EQ(core.complete(id, last.attempt_id, true, "late"), CompletionResult::kStale)
+      << "that attempt did not finish the job, so this is not a duplicate";
+  EXPECT_EQ(state(id), JobState::kFailed);
+}
+
+TEST_F(SchedulerCoreTest, WorkerRestartsCountAsLosses) {
+  add_worker("a");
+  const auto id = submit(job(1));
+  for (int i = 0; i < 3; ++i) {
+    schedule_one();
+    add_worker("a");
+  }
+  EXPECT_EQ(state(id), JobState::kFailed);
+  EXPECT_EQ(free_cores(), 4u);
+}
+
+// --- Lost AssignJob reply --------------------------------------------------
+
+TEST_F(SchedulerCoreTest, LateDeliveryFailureIsIgnoredOnceRunning) {
+  add_worker("a");
+  const auto id = submit(job(2));
+  const auto a = schedule_one();
+  ASSERT_TRUE(core.mark_running(id, a.attempt_id));
+  core.assignment_failed(id, a.attempt_id);
+  EXPECT_EQ(state(id), JobState::kRunning);
+  EXPECT_EQ(free_cores(), 2u);
+}
+
+TEST_F(SchedulerCoreTest, WorkerIsToldToCancelAfterDeliveryFailure) {
+  add_worker("a");
+  const auto id = submit(job(2));
+  const auto a = schedule_one();
+  core.assignment_failed(id, a.attempt_id);
+  EXPECT_FALSE(core.mark_running(id, a.attempt_id));
+  EXPECT_EQ(core.complete(id, a.attempt_id, true, ""), CompletionResult::kStale);
+}
+
+// --- Scheduler restart -----------------------------------------------------
+
+TEST_F(SchedulerCoreTest, ReportFromBeforeARestartMatchesNothing) {
+  auto run_one = [&](std::uint32_t instance) {
+    SchedulerConfig c = config;
+    c.instance_id = instance;
+    auto s = std::make_unique<SchedulerCore>(c, clock);
+    s->register_worker("a", {4, 8000});
+    s->submit(job(1));
+    const auto a = s->schedule().at(0);
+    return std::pair{std::move(s), a};
+  };
+  const auto [before, old] = run_one(7);
+  const auto [after, fresh] = run_one(8);
+  EXPECT_EQ(old.job_id >> 32, 7u);
+  EXPECT_EQ(old.attempt_id >> 32, 7u);
+  EXPECT_NE(old.job_id, fresh.job_id);
+  EXPECT_NE(old.attempt_id, fresh.attempt_id);
+  EXPECT_EQ(after->complete(old.job_id, old.attempt_id, true, "old"),
+            CompletionResult::kUnknownJob);
+  EXPECT_EQ(after->status(fresh.job_id)->state, JobState::kAssigned);
+}
+
+// --- Time limits -----------------------------------------------------------
+
+JobSpec limited(std::uint32_t max_retries = 0) {
+  auto spec = job(2, 100, 0, max_retries);
+  spec.time_limit = 1000ms;
+  return spec;
+}
+
+TEST_F(SchedulerCoreTest, TimeLimitFailsTheJobAtExactlyTheLimit) {
+  add_worker("a");
+  const auto id = submit(limited());
+  const auto a = schedule_one();
+  core.mark_running(id, a.attempt_id);
+  clock.advance(999ms);
+  core.enforce_time_limits();
+  EXPECT_EQ(state(id), JobState::kRunning);
+  clock.advance(1ms);
+  core.enforce_time_limits();
+  EXPECT_EQ(state(id), JobState::kFailed);
+  EXPECT_EQ(core.status(id)->result, kTimeLimitError);
+  EXPECT_EQ(free_cores(), 4u);
+  EXPECT_EQ(core.complete(id, a.attempt_id, true, "late"), CompletionResult::kStale);
+  EXPECT_EQ(free_cores(), 4u);
+}
+
+TEST_F(SchedulerCoreTest, TimeLimitUsesARetryAndRestartsForTheNextAttempt) {
+  add_worker("a");
+  const auto id = submit(limited(1));
+  const auto first = schedule_one();
+  clock.advance(1000ms);
+  core.enforce_time_limits();
+  EXPECT_EQ(state(id), JobState::kPending);
+  EXPECT_EQ(core.status(id)->retries_used, 1u);
+  EXPECT_FALSE(core.mark_running(id, first.attempt_id));
+  clock.advance(5000ms);  // time spent queued does not count
+  core.heartbeat("a");
+  schedule_one();
+  core.enforce_time_limits();
+  EXPECT_EQ(state(id), JobState::kAssigned);
+}
+
+TEST_F(SchedulerCoreTest, NoTimeLimitMeansNoTimeout) {
+  add_worker("a");
+  const auto id = submit(job(1));
+  schedule_one();
+  clock.advance(1000000ms);
+  core.enforce_time_limits();
+  EXPECT_EQ(state(id), JobState::kAssigned);
 }
 
 }  // namespace

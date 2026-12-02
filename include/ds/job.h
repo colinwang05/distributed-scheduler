@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -31,6 +32,7 @@ struct JobSpec {
   Resources resources;
   int priority = 0;  // higher runs first
   std::uint32_t max_retries = 0;
+  std::chrono::milliseconds time_limit{0};  // per attempt; 0 means none
 };
 
 struct JobStatus {
@@ -39,6 +41,7 @@ struct JobStatus {
   AttemptId attempt_id = 0;  // 0 until first assignment
   std::optional<WorkerId> worker;
   std::uint32_t retries_used = 0;
+  std::uint32_t worker_losses = 0;  // attempts voided by losing the worker
   std::string result;
 };
 
