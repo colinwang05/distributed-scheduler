@@ -151,6 +151,23 @@ TEST_F(SchedulerCoreTest, RepeatedCompletionIsIdempotent) {
   EXPECT_FALSE(core.mark_running(id, a.attempt_id));
 }
 
+TEST_F(SchedulerCoreTest, AttemptZeroNeverMatches) {
+  add_worker("a");
+  const auto id = submit(job(1));
+  EXPECT_EQ(core.complete(id, 0, true, ""), CompletionResult::kStale);
+  EXPECT_FALSE(core.mark_running(id, 0));
+  EXPECT_EQ(state(id), JobState::kPending);
+}
+
+TEST_F(SchedulerCoreTest, RepeatedRunningReportIsHarmless) {
+  add_worker("a");
+  const auto id = submit(job(1));
+  const auto a = schedule_one();
+  EXPECT_TRUE(core.mark_running(id, a.attempt_id));
+  EXPECT_TRUE(core.mark_running(id, a.attempt_id));
+  EXPECT_EQ(state(id), JobState::kRunning);
+}
+
 TEST_F(SchedulerCoreTest, CompletionForUnknownJob) {
   EXPECT_EQ(core.complete(42, 1, true, ""), CompletionResult::kUnknownJob);
 }

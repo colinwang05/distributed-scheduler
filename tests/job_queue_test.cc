@@ -39,6 +39,15 @@ TEST(JobQueue, RequeuedJobRegainsItsPlace) {
   EXPECT_EQ(ids(q), (std::vector<JobId>{1, 2}));
 }
 
+TEST(JobQueue, PushingAQueuedIdReplacesIt) {
+  JobQueue q(QueueOrder::kPriority);
+  q.push({1, 0, {}});
+  q.push({2, 5, {}});
+  q.push({1, 9, {}});
+  EXPECT_EQ(q.size(), 2u);
+  EXPECT_EQ(ids(q), (std::vector<JobId>{1, 2}));
+}
+
 TEST(JobQueue, RemoveReportsMissingJobs) {
   JobQueue q(QueueOrder::kFifo);
   q.push({1, 0, {}});

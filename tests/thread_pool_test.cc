@@ -15,6 +15,20 @@ using test::Event;
 
 TEST(ThreadPool, ReportsSize) { EXPECT_EQ(ThreadPool(3).size(), 3u); }
 
+TEST(ThreadPool, RejectsZeroThreads) {
+  EXPECT_THROW(ThreadPool(0), std::invalid_argument);
+}
+
+TEST(ThreadPool, ConcurrentShutdownsAreSafe) {
+  ThreadPool pool(2);
+  std::atomic<int> ran{0};
+  for (int i = 0; i < 100; ++i) pool.submit([&] { ++ran; });
+  std::thread other([&] { pool.shutdown(); });
+  pool.shutdown();
+  other.join();
+  EXPECT_EQ(ran, 100);
+}
+
 TEST(ThreadPool, ShutdownRunsEveryQueuedTask) {
   ThreadPool pool(4);
   std::atomic<int> ran{0};

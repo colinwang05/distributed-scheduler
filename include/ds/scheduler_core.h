@@ -4,6 +4,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -69,7 +70,7 @@ class SchedulerCore {
   void assignment_failed(JobId job, AttemptId attempt);
 
   // False if the attempt has been replaced or voided, or the job is finished.
-  // The worker must then cancel it.
+  // The worker must then cancel it. Repeating it for a running attempt is true.
   bool mark_running(JobId job, AttemptId attempt);
 
   // A failure requeues the job while retries remain. Repeating the report that
@@ -107,12 +108,24 @@ class SchedulerCore {
     TimePoint last_heartbeat{};
   };
 
+  // Helpers. Each requires mutex_ to be held.
+  bool fits_some_live_worker(const Resources& request) const;
+  // Ends the job's current attempt, optionally returning its reservation.
+  void close_attempt(JobRecord& job, bool release_resources);
+  void requeue(JobRecord& job);
+  void finish(JobRecord& job, JobState state, std::string result);
+  void retry_or_fail(JobRecord& job, std::string error);
+  // Voids every attempt on the worker and records a worker loss for each job.
+  // Does not touch the worker's own record.
+  void lose_jobs_on(const WorkerId& id);
+
   const SchedulerConfig config_;
   const Clock& clock_;
 
   mutable std::mutex mutex_;  // guards everything below
   JobQueue queue_;
   std::map<JobId, JobRecord> jobs_;
+  std::set<JobId> active_;  // jobs in kAssigned or kRunning
   std::map<WorkerId, WorkerRecord> workers_;
   std::map<std::string, JobId> request_ids_;
   // Counters for the low 32 bits of ids.

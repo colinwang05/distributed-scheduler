@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <set>
+#include <unordered_map>
 #include <vector>
 
 #include "ds/clock.h"
@@ -19,9 +21,9 @@ struct QueuedJob {
 // Pending jobs. Not thread-safe: SchedulerCore guards it with its own mutex.
 class JobQueue {
  public:
-  explicit JobQueue(QueueOrder order) : order_(order) {}
+  explicit JobQueue(QueueOrder order) : jobs_(Before{order}) {}
 
-  void push(const QueuedJob& job);
+  void push(const QueuedJob& job);  // replaces the entry if id is queued
   bool remove(JobId id);  // false if not queued
 
   // kFifo: ascending id. kPriority: descending priority, then ascending id.
@@ -31,8 +33,14 @@ class JobQueue {
   std::size_t size() const;
 
  private:
-  QueueOrder order_;
-  std::vector<QueuedJob> jobs_;
+  // True if a should be scheduled before b.
+  struct Before {
+    QueueOrder order;
+    bool operator()(const QueuedJob& a, const QueuedJob& b) const;
+  };
+
+  std::set<QueuedJob, Before> jobs_;             // kept in scheduling order
+  std::unordered_map<JobId, QueuedJob> by_id_;  // finds an entry to remove
 };
 
 }  // namespace ds

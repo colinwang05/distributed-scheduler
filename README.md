@@ -2,8 +2,9 @@
 
 A C++20 distributed job scheduler inspired by Google's Borg.
 
-**Status:** skeleton. Interfaces and tests exist; the implementations are stubs
-that throw `ds::NotImplemented`, so most tests are expected to fail.
+**Status:** the scheduler core, job queue, placement and thread pool are
+implemented and pass the test suite. Networking, the apps and the worker are
+not written yet.
 
 ## Layout
 
@@ -51,8 +52,5 @@ Even then, passing tests do not prove the absence of races.
 
 ## Implementation order
 
-1. `job_queue.cc`
-2. `placement.cc`
-3. `scheduler_core.cc`
-4. `thread_pool.cc`
-5. gRPC wiring and the three apps, with end-to-end tests
+1. ~~Core: `job_queue.cc`, `placement.cc`, `scheduler_core.cc`, `thread_pool.cc`~~
+2. gRPC wiring and the three apps, with end-to-end tests
