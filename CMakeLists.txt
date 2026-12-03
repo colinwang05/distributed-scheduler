@@ -24,9 +24,39 @@ target_include_directories(ds_core PUBLIC include)
 target_link_libraries(ds_core PUBLIC Threads::Threads)
 target_compile_options(ds_core PRIVATE -Wall -Wextra)
 
+# Generated protobuf messages and gRPC stubs, from proto/scheduler.proto.
+# Code includes them as "scheduler.pb.h" and "scheduler.grpc.pb.h".
+find_package(Protobuf CONFIG REQUIRED)
+find_package(gRPC CONFIG REQUIRED)
+
+set(DS_PROTO_OUT ${CMAKE_CURRENT_BINARY_DIR}/generated)
+file(MAKE_DIRECTORY ${DS_PROTO_OUT})
+add_library(ds_proto proto/scheduler.proto)
+target_link_libraries(ds_proto PUBLIC protobuf::libprotobuf gRPC::grpc++)
+target_include_directories(ds_proto PUBLIC ${DS_PROTO_OUT})
+protobuf_generate(TARGET ds_proto
+  IMPORT_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/proto
+  PROTOC_OUT_DIR ${DS_PROTO_OUT})
+protobuf_generate(TARGET ds_proto
+  LANGUAGE grpc
+  GENERATE_EXTENSIONS .grpc.pb.h .grpc.pb.cc
+  PLUGIN "protoc-gen-grpc=$<TARGET_FILE:gRPC::grpc_cpp_plugin>"
+  IMPORT_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/proto
+  PROTOC_OUT_DIR ${DS_PROTO_OUT})
+
+# Networking: the scheduler server, worker and client, built on the core.
+add_library(ds_net
+  src/client.cc
+  src/convert.cc
+  src/jobs.cc
+  src/scheduler_server.cc
+  src/worker.cc)
+target_link_libraries(ds_net PUBLIC ds_core ds_proto)
+target_compile_options(ds_net PRIVATE -Wall -Wextra)
+
 foreach(app scheduler worker client)
   add_executable(ds_${app} apps/${app}_main.cc)
-  target_link_libraries(ds_${app} PRIVATE ds_core)
+  target_link_libraries(ds_${app} PRIVATE ds_net)
 endforeach()
 
 include(CTest)

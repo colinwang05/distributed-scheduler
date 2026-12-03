@@ -2,27 +2,79 @@
 
 A C++20 distributed job scheduler inspired by Google's Borg.
 
-**Status:** the scheduler core, job queue, placement and thread pool are
-implemented and pass the test suite. Networking, the apps and the worker are
-not written yet.
+**Status:** MVP. A scheduler, workers and a client run as separate processes
+over gRPC. Only the `sleep` job type exists so far, and workers can't cancel
+jobs yet.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `proto/scheduler.proto` | gRPC interface (not yet wired into the build) |
+| `proto/scheduler.proto` | gRPC interface, compiled into the `ds_proto` library |
 | `include/ds/` | Headers. Behaviour is specified in their comments |
-| `src/` | Core logic, no networking |
+| `src/` | Core logic (`ds_core`) and networking (`ds_net`) |
 | `apps/` | Scheduler, worker and client entry points |
 | `tests/` | GoogleTest suite |
 
 ## Build and test
 
-Needs CMake and GoogleTest (`brew install cmake googletest`).
+Needs CMake, GoogleTest and gRPC:
+
+```bash
+brew install cmake googletest grpc pkg-config
+```
+
+Use Xcode's toolchain, not older Command Line Tools. Older tools build, but
+warn that the Homebrew libraries target a newer macOS:
+
+```bash
+sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+```
+
+The generated code lands in `build/generated/` and is included as
+`"scheduler.pb.h"` and `"scheduler.grpc.pb.h"`.
 
 ```bash
 cmake -S . -B build && cmake --build build -j && ctest --test-dir build --output-on-failure
 ```
+
+## Run a cluster
+
+Each command in its own terminal, from the project root:
+
+```bash
+./build/ds_scheduler --port=5000
+```
+
+```bash
+./build/ds_worker --id=a --cores=4 --memory=8000
+```
+
+```bash
+./build/ds_worker --id=b --cores=4 --memory=8000
+```
+
+```bash
+./build/ds_client submit --type=sleep --params=2000 --cores=2 --wait
+```
+
+Stop the worker running the job with Ctrl+C, and after the 5s lease the job
+finishes on the other worker. `ds_client` with no arguments prints its options.
+
+| Scheduler flag | Default |
+|---|---|
+| `--port` | 5000 |
+| `--queue` | `fifo` or `priority` |
+| `--placement` | `least-loaded` or `bin-packing` |
+| `--lease-ms`, `--starvation-ms`, `--max-worker-losses`, `--loop-ms` | 5000, 30000, 3, 50 |
+
+| Worker flag | Default |
+|---|---|
+| `--id` | required |
+| `--cores`, `--memory` | all CPU cores, 8000 |
+| `--scheduler` | `127.0.0.1:5000` |
+| `--port`, `--advertise-host` | any free port, `127.0.0.1` |
+| `--heartbeat-ms` | 1000 |
 
 ## Testing a concurrent system
 
@@ -34,6 +86,7 @@ layer can promise.
 | `unit` | Full | Exact decisions, using a manual clock and fixed tie-breaks |
 | `simulation` | Full, per seed | Invariants after every step of random event sequences |
 | `concurrency` | Interleaving varies | Only properties true under every interleaving |
+| `e2e` | Real time and network | A real scheduler and workers in one process, over localhost |
 
 Run one layer with `ctest --test-dir build -L unit`.
 
@@ -53,4 +106,6 @@ Even then, passing tests do not prove the absence of races.
 ## Implementation order
 
 1. ~~Core: `job_queue.cc`, `placement.cc`, `scheduler_core.cc`, `thread_pool.cc`~~
-2. gRPC wiring and the three apps, with end-to-end tests
+2. ~~MVP: gRPC wiring and the three apps, with end-to-end tests~~
+3. Worker failure handling: cancellation, contact loss, chunk errors
+4. Real workloads, work stealing, Docker Compose, benchmarks
