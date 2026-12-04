@@ -8,6 +8,7 @@
 #include "ds/convert.h"
 #include "ds/jobs.h"
 #include "ds/rpc.h"
+#include "ds/scheduler_core.h"
 
 namespace ds {
 
@@ -22,8 +23,7 @@ class Worker::Service final : public v1::Worker::Service {
       response->set_accepted(false);  // the scheduler requeues it
       return grpc::Status::OK;
     }
-    owner_.start_job(request->job_id(), request->attempt_id(), *spec);
-    response->set_accepted(true);
+    response->set_accepted(owner_.start_job(request->job_id(), request->attempt_id(), *spec));
     return grpc::Status::OK;
   }
 
@@ -52,6 +52,7 @@ int Worker::start() {
   advertise_address_ = config_.advertise_host + ":" + std::to_string(port);
   heartbeat_thread_ = std::thread([this] { heartbeat_loop(); });
   report_thread_ = std::thread([this] { report_loop(); });
+  timer_thread_ = std::thread([this] { timer_loop(); });
   return port;
 }
 
@@ -64,35 +65,160 @@ void Worker::stop() {
     std::lock_guard lock(mutex_);
     if (stopped_) return;
     stopped_ = true;
+    for (auto& [attempt, job] : running_) job->cancel(CancelReason::kStopping);
   }
   cv_.notify_all();
   if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
   if (report_thread_.joinable()) report_thread_.join();
+  if (timer_thread_.joinable()) timer_thread_.join();
   if (server_) server_->Shutdown(std::chrono::system_clock::now() + std::chrono::seconds(1));
-  pool_.shutdown();  // waits for running chunks; their reports are never sent
+  pool_.shutdown();  // waits for the cancelled chunks to return
 }
 
 // --- Running jobs ----------------------------------------------------------
 
-void Worker::start_job(JobId job, AttemptId attempt, const JobSpec& spec) {
-  enqueue({job, attempt, false, false, ""});
+bool Worker::RunningJob::cancel(CancelReason why) {
+  CancelReason expected = CancelReason::kNone;
+  if (!reason.compare_exchange_strong(expected, why)) return false;
+  cancelled = true;  // after reason, so anyone who sees the flag sees why
+  return true;
+}
+
+void Worker::RunningJob::fail(const std::string& message) {
+  {
+    std::lock_guard lock(error_mutex);
+    if (error.empty()) error = message.empty() ? "job failed" : message;
+  }
+  cancel(CancelReason::kFailed);
+}
+
+bool Worker::start_job(JobId job, AttemptId attempt, const JobSpec& spec) {
+  auto running = std::make_shared<RunningJob>();
+  running->job = job;
+  running->attempt = attempt;
+  if (spec.time_limit > Duration::zero()) {
+    running->deadline = std::chrono::steady_clock::now() + spec.time_limit;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    if (stopped_) return false;
+    // A repeated AssignJob for an attempt we already run: accept, don't rerun.
+    if (!running_.emplace(attempt, running).second) return true;
+    reports_.push_back({job, attempt, false, false, ""});
+  }
+  cv_.notify_all();  // the reporter, and the timer if there is a deadline
 
   std::shared_ptr<JobRun> run;
   try {
-    run = std::make_shared<JobRun>(make_job(spec));
+    run = std::make_shared<JobRun>(config_.make_job ? config_.make_job(spec) : make_job(spec));
   } catch (const std::exception& e) {
-    enqueue({job, attempt, true, false, e.what()});
-    return;
+    running->fail(e.what());
+  } catch (...) {
+    running->fail("could not create the job");
+  }
+  if (!run) {
+    finish_job(*running, nullptr);
+    return true;
   }
 
   const std::size_t cores = std::max<std::size_t>(1, spec.resources.cpu_cores);
   try {
     run_chunks(
-        pool_, run->chunks, cores, [run](std::size_t i) { run->chunk(i); },
+        pool_, run->chunks, cores,
+        [running, run](std::size_t i) {
+          if (running->cancelled) return;  // skip what is left once cancelled
+          try {
+            run->chunk(i, running->cancelled);
+          } catch (const std::exception& e) {
+            running->fail(e.what());
+          } catch (...) {
+            running->fail("unknown exception");
+          }
+        },
         // Runs on a pool thread: only hand the report off, never wait here.
-        [this, run, job, attempt] { enqueue({job, attempt, true, true, run->result()}); });
+        [this, running, run] { finish_job(*running, run.get()); });
   } catch (const std::runtime_error&) {
     // The pool is shutting down because the worker is stopping.
+    std::lock_guard lock(mutex_);
+    running_.erase(attempt);
+  }
+  return true;
+}
+
+void Worker::finish_job(RunningJob& job, JobRun* run) {
+  std::optional<Report> report;
+  switch (job.reason.load()) {
+    case CancelReason::kNone:
+      try {
+        report = Report{job.job, job.attempt, true, true, run->result()};
+      } catch (const std::exception& e) {
+        report = Report{job.job, job.attempt, true, false, e.what()};
+      } catch (...) {
+        report = Report{job.job, job.attempt, true, false, "could not build the result"};
+      }
+      break;
+    case CancelReason::kFailed: {
+      std::lock_guard lock(job.error_mutex);
+      report = Report{job.job, job.attempt, true, false, job.error};
+      break;
+    }
+    case CancelReason::kTimeLimit:
+      report = Report{job.job, job.attempt, true, false, kTimeLimitError};
+      break;
+    case CancelReason::kRefused:
+    case CancelReason::kLostContact:
+    case CancelReason::kStopping:
+      break;  // the scheduler has already given up on this attempt
+  }
+
+  {
+    std::lock_guard lock(mutex_);
+    running_.erase(job.attempt);
+    if (report) reports_.push_back(std::move(*report));
+  }
+  cv_.notify_all();
+}
+
+void Worker::cancel(AttemptId attempt, CancelReason why) {
+  std::lock_guard lock(mutex_);
+  const auto it = running_.find(attempt);
+  if (it != running_.end()) it->second->cancel(why);
+}
+
+std::size_t Worker::cancel_all(CancelReason why) {
+  std::lock_guard lock(mutex_);
+  std::size_t cancelled = 0;
+  for (auto& [attempt, job] : running_) {
+    if (job->cancel(why)) ++cancelled;
+  }
+  return cancelled;
+}
+
+std::size_t Worker::running_jobs() const {
+  std::lock_guard lock(mutex_);
+  return running_.size();
+}
+
+void Worker::timer_loop() {
+  std::unique_lock lock(mutex_);
+  while (!stopped_) {
+    const auto now = std::chrono::steady_clock::now();
+    std::optional<std::chrono::steady_clock::time_point> next;
+    for (auto& [attempt, job] : running_) {
+      if (!job->deadline || job->cancelled) continue;
+      if (*job->deadline <= now) {
+        job->cancel(CancelReason::kTimeLimit);
+        log("job " + std::to_string(job->job) + " passed its time limit; cancelled");
+      } else if (!next || *job->deadline < *next) {
+        next = job->deadline;
+      }
+    }
+    // Woken early by stop() and by new jobs, which may have sooner deadlines.
+    if (next) {
+      cv_.wait_until(lock, *next);
+    } else {
+      cv_.wait(lock);
+    }
   }
 }
 
@@ -138,7 +264,9 @@ bool Worker::send(const Report& report) {
     v1::ReportRunningResponse response;
     if (!scheduler_->ReportRunning(&context, request, &response).ok()) return false;
     if (!response.accepted()) {
-      log_line("[worker " + config_.id + "] " + name + " is no longer valid");
+      // Another attempt replaced this one, or the job is over. Stop working on it.
+      log(name + " is no longer valid; cancelled");
+      cancel(report.attempt, CancelReason::kRefused);
     }
     return true;
   }
@@ -153,7 +281,7 @@ bool Worker::send(const Report& report) {
 
   const auto result = from_proto(response.status());
   if (result == CompletionResult::kStale || result == CompletionResult::kUnknownJob) {
-    log_line("[worker " + config_.id + "] result for " + name + " was discarded");
+    log("result for " + name + " was discarded");
   }
   return true;  // every answer is final
 }
@@ -171,17 +299,19 @@ bool Worker::register_once() {
   set_timeout(context, config_.rpc_timeout);
   const grpc::Status status = scheduler_->RegisterWorker(&context, request, &response);
   if (!status.ok()) {
-    log_line("[worker " + config_.id + "] could not register: " + status.error_message());
+    log("could not register: " + status.error_message());
   }
   return status.ok();
 }
 
 void Worker::heartbeat_loop() {
+  auto last_contact = std::chrono::steady_clock::now();
   for (;;) {
     if (!registered_) {
       if (register_once()) {
         registered_ = true;
-        log_line("[worker " + config_.id + "] registered as " + advertise_address_);
+        last_contact = std::chrono::steady_clock::now();
+        log("registered as " + advertise_address_);
       }
     } else {
       v1::HeartbeatRequest request;
@@ -189,16 +319,35 @@ void Worker::heartbeat_loop() {
       v1::HeartbeatResponse response;
       grpc::ClientContext context;
       set_timeout(context, config_.rpc_timeout);
-      if (scheduler_->Heartbeat(&context, request, &response).ok() && !response.known()) {
-        log_line("[worker " + config_.id + "] scheduler forgot us; registering again");
-        registered_ = false;
-        continue;  // re-register now, not after another interval
+      if (scheduler_->Heartbeat(&context, request, &response).ok()) {
+        last_contact = std::chrono::steady_clock::now();
+        if (!response.known()) {
+          // The scheduler restarted or declared us dead, so it has already
+          // given our jobs up. Stop them, then join again at once.
+          const std::size_t n = cancel_all(CancelReason::kLostContact);
+          log("scheduler forgot us; cancelled " + std::to_string(n) +
+              " jobs and registering again");
+          registered_ = false;
+          continue;
+        }
+      }
+    }
+
+    // Unreachable for too long: the scheduler is about to hand our jobs to
+    // other workers, so stop spending cores on them.
+    if (std::chrono::steady_clock::now() - last_contact >= config_.contact_timeout) {
+      if (const std::size_t n = cancel_all(CancelReason::kLostContact)) {
+        log("no contact with the scheduler; cancelled " + std::to_string(n) + " jobs");
       }
     }
 
     std::unique_lock lock(mutex_);
     if (cv_.wait_for(lock, config_.heartbeat_interval, [this] { return stopped_; })) return;
   }
+}
+
+void Worker::log(const std::string& message) const {
+  log_line("[worker " + config_.id + "] " + message);
 }
 
 }  // namespace ds

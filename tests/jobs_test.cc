@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <stdexcept>
 
 #include "ds/jobs.h"
@@ -18,8 +19,16 @@ JobSpec sleep_job(const std::string& params, std::uint32_t cores = 1) {
 TEST(Jobs, SleepUsesOneChunkPerCore) {
   const JobRun run = make_job(sleep_job("0", 3));
   EXPECT_EQ(run.chunks, 3u);
-  for (std::size_t i = 0; i < run.chunks; ++i) run.chunk(i);
+  const std::atomic<bool> cancelled{false};
+  for (std::size_t i = 0; i < run.chunks; ++i) run.chunk(i, cancelled);
   EXPECT_EQ(run.result(), "slept 0ms");
+}
+
+TEST(Jobs, CancelledSleepReturnsEarly) {
+  // A day-long sleep that is already cancelled must return, not hang the test.
+  const JobRun run = make_job(sleep_job("86400000"));
+  const std::atomic<bool> cancelled{true};
+  run.chunk(0, cancelled);
 }
 
 TEST(Jobs, SleepRejectsBadParams) {

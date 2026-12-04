@@ -30,7 +30,16 @@ JobRun make_sleep(const JobSpec& spec) {
 
   JobRun run;
   run.chunks = std::max<std::size_t>(1, spec.resources.cpu_cores);
-  run.chunk = [duration](std::size_t) { std::this_thread::sleep_for(duration); };
+  // Sleeps in short slices so that cancelling takes effect quickly.
+  run.chunk = [duration](std::size_t, const std::atomic<bool>& cancelled) {
+    constexpr std::chrono::milliseconds kSlice(10);
+    const auto end = std::chrono::steady_clock::now() + duration;
+    while (!cancelled) {
+      const auto left = end - std::chrono::steady_clock::now();
+      if (left <= std::chrono::steady_clock::duration::zero()) return;
+      std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(left, kSlice));
+    }
+  };
   run.result = [duration] { return "slept " + std::to_string(duration.count()) + "ms"; };
   return run;
 }
