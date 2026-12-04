@@ -3,6 +3,7 @@
 // never assert how long something took.
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "ds/client.h"
+#include "ds/jobs.h"
 #include "ds/rpc.h"
 #include "ds/scheduler_core.h"
 #include "ds/scheduler_server.h"
@@ -138,7 +140,39 @@ TEST_F(Cluster, FailingJobIsRetriedThenFails) {
   const JobStatus s = wait_until_final(id);
   EXPECT_EQ(s.state, JobState::kFailed);
   EXPECT_EQ(s.retries_used, 1u);
-  EXPECT_NE(s.result.find("not implemented"), std::string::npos) << s.result;
+  EXPECT_NE(s.result.find("missing param 'n'"), std::string::npos) << s.result;
+}
+
+// The result of running a job in this process, to compare with the cluster's.
+std::string run_locally(JobType type, const std::string& params) {
+  JobSpec spec = test::job(1);
+  spec.type = type;
+  spec.params = params;
+  const JobRun run = make_job(spec);
+  const std::atomic<bool> cancelled{false};
+  for (std::size_t i = 0; i < run.chunks; ++i) run.chunk(i, cancelled);
+  return run.result();
+}
+
+TEST_F(Cluster, MatrixMultiplyRunsOnSeveralCores) {
+  add_worker("a");
+  const JobStatus s = wait_until_final(submit(JobType::kMatrixMultiply, "n=64,seed=7", 4));
+  EXPECT_EQ(s.state, JobState::kSucceeded) << s.result;
+  EXPECT_EQ(s.result, run_locally(JobType::kMatrixMultiply, "n=64,seed=7"));
+}
+
+TEST_F(Cluster, SortRunsOnSeveralCores) {
+  add_worker("a");
+  const JobStatus s = wait_until_final(submit(JobType::kSort, "n=100000,seed=7", 4));
+  EXPECT_EQ(s.state, JobState::kSucceeded) << s.result;
+  EXPECT_EQ(s.result, run_locally(JobType::kSort, "n=100000,seed=7"));
+}
+
+TEST_F(Cluster, MonteCarloRunsOnSeveralCores) {
+  add_worker("a");
+  const JobStatus s = wait_until_final(submit(JobType::kMonteCarlo, "samples=500000,seed=7", 4));
+  EXPECT_EQ(s.state, JobState::kSucceeded) << s.result;
+  EXPECT_EQ(s.result, run_locally(JobType::kMonteCarlo, "samples=500000,seed=7"));
 }
 
 TEST_F(Cluster, JobMovesWhenItsWorkerDies) {

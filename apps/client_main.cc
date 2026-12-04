@@ -20,8 +20,12 @@ options for both:
   --scheduler=HOST:PORT   default 127.0.0.1:5000
   --wait                  poll until the job succeeds or fails
 
-job types: sleep (params: milliseconds). Others are not implemented yet:
-  matrix-multiply, sort, monte-carlo
+job types and their --params:
+  sleep             milliseconds, e.g. 500
+  matrix-multiply   n=512,seed=7           (n up to 2048)
+  sort              n=1000000,seed=7       (n up to 10000000)
+  monte-carlo       samples=1000000,seed=7 (samples up to 1000000000)
+seed is optional and defaults to 0.
 )";
 
 bool is_final(ds::JobState state) {
