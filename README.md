@@ -3,8 +3,9 @@
 A C++20 distributed job scheduler inspired by Google's Borg.
 
 **Status:** MVP. A scheduler, workers and a client run as separate processes
-over gRPC. Only the `sleep` job type exists so far, and workers can't cancel
-jobs yet.
+over gRPC. Workers cancel jobs that pass their time limit, that the scheduler
+gave to someone else, or when they lose contact with the scheduler. Only the
+`sleep` job type exists so far.
 
 ## Layout
 
@@ -86,7 +87,7 @@ layer can promise.
 | `unit` | Full | Exact decisions, using a manual clock and fixed tie-breaks |
 | `simulation` | Full, per seed | Invariants after every step of random event sequences |
 | `concurrency` | Interleaving varies | Only properties true under every interleaving |
-| `e2e` | Real time and network | A real scheduler and workers in one process, over localhost |
+| `e2e` | Real time and network | A real scheduler and workers in one process, over localhost; and a real worker against a fake scheduler |
 
 Run one layer with `ctest --test-dir build -L unit`.
 
@@ -107,5 +108,5 @@ Even then, passing tests do not prove the absence of races.
 
 1. ~~Core: `job_queue.cc`, `placement.cc`, `scheduler_core.cc`, `thread_pool.cc`~~
 2. ~~MVP: gRPC wiring and the three apps, with end-to-end tests~~
-3. Worker failure handling: cancellation, contact loss, chunk errors
+3. ~~Worker failure handling: cancellation, contact loss, chunk errors~~
 4. Real workloads, work stealing, Docker Compose, benchmarks

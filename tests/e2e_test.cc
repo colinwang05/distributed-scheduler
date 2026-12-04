@@ -13,6 +13,7 @@
 
 #include "ds/client.h"
 #include "ds/rpc.h"
+#include "ds/scheduler_core.h"
 #include "ds/scheduler_server.h"
 #include "ds/worker.h"
 #include "test_util.h"
@@ -153,6 +154,22 @@ TEST_F(Cluster, JobMovesWhenItsWorkerDies) {
   EXPECT_EQ(s.worker, "b");
   EXPECT_EQ(s.worker_losses, 1u);
   EXPECT_EQ(s.retries_used, 0u);
+}
+
+TEST_F(Cluster, TimeLimitFailsTheJobAndFreesTheWorker) {
+  add_worker("a", 2);
+  JobSpec spec = test::job(2);
+  spec.params = "600000";  // ten minutes, far longer than the test's timeouts
+  spec.time_limit = 100ms;
+  const SubmitResult submitted = client_->submit(spec);
+  ASSERT_TRUE(submitted.accepted) << submitted.error;
+
+  const JobStatus s = wait_until_final(submitted.job_id);
+  EXPECT_EQ(s.state, JobState::kFailed);
+  EXPECT_EQ(s.result, kTimeLimitError);
+  // The worker cancelled the sleep, so its cores can run the next job.
+  EXPECT_TRUE(wait_until([&] { return workers_[0]->running_jobs() == 0; }));
+  EXPECT_EQ(wait_until_final(submit(JobType::kSleep, "1", 2)).state, JobState::kSucceeded);
 }
 
 TEST_F(Cluster, JobsWaitForAWorkerToJoin) {
