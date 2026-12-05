@@ -1,7 +1,7 @@
 {
   "context": {
     "date": "2026-12-04T18:17:10-06:00",
-    "host_name": "Colins-MacBook-Pro-2.local",
+    "host_name": "redacted",
     "executable": "./build-bench/benchmarks/pool_benchmark",
     "num_cpus": 12,
     "mhz_per_cpu": 24,
