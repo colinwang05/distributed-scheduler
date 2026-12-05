@@ -16,13 +16,14 @@ four built-in job types.
 | `src/` | Core logic (`ds_core`) and networking (`ds_net`) |
 | `apps/` | Scheduler, worker and client entry points |
 | `tests/` | GoogleTest suite |
+| `benchmarks/` | Google Benchmark suite, results and how to rerun them |
 
 ## Build and test
 
 Needs CMake, GoogleTest and gRPC:
 
 ```bash
-brew install cmake googletest grpc pkg-config
+brew install cmake googletest grpc pkg-config google-benchmark
 ```
 
 Use Xcode's toolchain, not older Command Line Tools. Older tools build, but
@@ -122,4 +123,5 @@ Even then, passing tests do not prove the absence of races.
 2. ~~MVP: gRPC wiring and the three apps, with end-to-end tests~~
 3. ~~Worker failure handling: cancellation, contact loss, chunk errors~~
 4. ~~Real workloads: matrix multiply, sort, Monte Carlo~~
-5. Work stealing, Docker Compose, benchmarks
+5. ~~Work stealing, with thread pool benchmarks (see `benchmarks/README.md`)~~
+6. Docker Compose, cluster benchmarks

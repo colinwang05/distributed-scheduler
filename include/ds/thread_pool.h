@@ -1,20 +1,26 @@
 #pragma once
 
-#include <condition_variable>
 #include <cstddef>
-#include <deque>
 #include <functional>
-#include <mutex>
-#include <thread>
-#include <vector>
+#include <memory>
 
 namespace ds {
 
-// Version 1: one shared queue guarded by a mutex. Work stealing replaces the
-// internals later; the tests in thread_pool_test.cc must keep passing unchanged.
+enum class PoolKind {
+  // Version 1: one queue guarded by one mutex, shared by every thread.
+  kSharedQueue,
+  // Version 2: a queue per thread. A pool thread pushes and pops at the back of
+  // its own queue; a thread with nothing to do steals from the front of
+  // another's. Submissions from outside the pool go to the queues in turn.
+  kWorkStealing,
+};
+
+// Both kinds behave the same through this interface; thread_pool_test.cc runs
+// against the default. Neither promises an order between tasks.
 class ThreadPool {
  public:
-  explicit ThreadPool(std::size_t threads);  // throws std::invalid_argument for 0
+  // Throws std::invalid_argument for 0 threads.
+  explicit ThreadPool(std::size_t threads, PoolKind kind = PoolKind::kWorkStealing);
   ~ThreadPool();  // calls shutdown()
 
   ThreadPool(const ThreadPool&) = delete;
@@ -30,17 +36,14 @@ class ThreadPool {
   void shutdown();
 
   std::size_t size() const { return size_; }
+  PoolKind kind() const { return kind_; }
+
+  class Impl;  // public only so the implementations in the .cc can derive from it
 
  private:
-  void worker_loop();
-
   const std::size_t size_;
-  std::mutex mutex_;
-  std::condition_variable work_available_;
-  std::deque<std::function<void()>> tasks_;  // guarded by mutex_
-  bool stopping_ = false;                    // guarded by mutex_
-  std::vector<std::thread> threads_;
-  std::once_flag joined_;
+  const PoolKind kind_;
+  std::unique_ptr<Impl> impl_;
 };
 
 // Runs chunk(0..count-1) on the pool with at most max_parallel in flight, then

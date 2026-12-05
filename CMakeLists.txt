@@ -59,6 +59,12 @@ foreach(app scheduler worker client)
   target_link_libraries(ds_${app} PRIVATE ds_net)
 endforeach()
 
+# Benchmarks, built only when Google Benchmark is installed.
+find_package(benchmark CONFIG QUIET)
+if(benchmark_FOUND)
+  add_subdirectory(benchmarks)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
   add_subdirectory(tests)
