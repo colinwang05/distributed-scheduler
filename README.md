@@ -3,7 +3,7 @@
 A C++20 distributed job scheduler inspired by Google's Borg.
 
 **Status:** MVP with real workloads. A scheduler, workers and a client run as separate processes
-over gRPC. Workers cancel jobs that pass their time limit, that the scheduler
+over gRPC, natively or as a Docker Compose cluster. Workers cancel jobs that pass their time limit, that the scheduler
 gave to someone else, or when they lose contact with the scheduler. There are
 four built-in job types.
 
@@ -17,6 +17,8 @@ four built-in job types.
 | `apps/` | Scheduler, worker and client entry points |
 | `tests/` | GoogleTest suite |
 | `benchmarks/` | Google Benchmark suite, results and how to rerun them |
+| `Dockerfile`, `compose.yaml` | Image with all three apps; a 1 scheduler, 3 worker cluster |
+| `scripts/cluster_test.sh` | Failure tests against the Docker cluster |
 
 ## Build and test
 
@@ -78,6 +80,46 @@ finishes on the other worker. `ds_client` with no arguments prints its options.
 | `--port`, `--advertise-host` | any free port, `127.0.0.1` |
 | `--heartbeat-ms` | 1000 |
 
+## Run a cluster in Docker
+
+`compose.yaml` runs one scheduler and three workers (2 cores, 2000 MB each),
+each in its own container, built from one Ubuntu 24.04 image:
+
+```bash
+docker compose up --build -d
+```
+
+```bash
+docker compose exec scheduler ds_client submit --type=sort --params=n=1000000 --cores=2 --wait
+```
+
+The scheduler is also published on the host at port 5050 (5000 is usually
+taken by macOS's AirPlay Receiver; set `DS_PORT` to change it):
+
+```bash
+./build/ds_client submit --scheduler=127.0.0.1:5050 --type=sleep --params=2000 --wait
+```
+
+Make failures by hand:
+
+| Command | Simulates | Expected |
+|---|---|---|
+| `docker compose kill worker-2` | A crash | After the 5s lease its jobs move to another worker, counting one worker loss |
+| `docker compose pause worker-2`, later `unpause` | A frozen machine or a network partition | As a crash; on waking, the worker is told it is unknown, cancels its jobs (or has its late results refused as stale) and registers again |
+| `docker compose restart scheduler` | Scheduler restart | Workers register again; earlier jobs are gone, since state is in memory |
+| `docker compose start worker-2` | A replacement machine | It registers and takes new jobs |
+
+`scripts/cluster_test.sh` runs all of these and checks the outcomes, then takes
+the cluster down. It takes about a minute.
+
+```bash
+scripts/cluster_test.sh
+```
+
+Each worker is its own service rather than a replica of one, since it needs a
+name only it answers to (`--advertise-host`). To add one, copy a worker block
+in `compose.yaml`. `docker build --target test .` runs the test suite on Linux.
+
 ## Job types
 
 | `--type` | `--params` | Result |
@@ -124,4 +166,5 @@ Even then, passing tests do not prove the absence of races.
 3. ~~Worker failure handling: cancellation, contact loss, chunk errors~~
 4. ~~Real workloads: matrix multiply, sort, Monte Carlo~~
 5. ~~Work stealing, with thread pool benchmarks (see `benchmarks/README.md`)~~
-6. Docker Compose, cluster benchmarks
+6. ~~Docker Compose cluster, with failure tests by killing containers~~
+7. Cluster benchmarks

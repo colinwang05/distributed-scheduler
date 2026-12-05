@@ -26,14 +26,20 @@ target_compile_options(ds_core PRIVATE -Wall -Wextra)
 
 # Generated protobuf messages and gRPC stubs, from proto/scheduler.proto.
 # Code includes them as "scheduler.pb.h" and "scheduler.grpc.pb.h".
-find_package(Protobuf CONFIG REQUIRED)
+# Homebrew ships CMake config files for protobuf; Ubuntu's packages don't, so
+# fall back to CMake's own FindProtobuf module there (used by the Dockerfile).
+find_package(Protobuf CONFIG QUIET)
+if(NOT Protobuf_FOUND)
+  find_package(Protobuf MODULE REQUIRED)
+endif()
 find_package(gRPC CONFIG REQUIRED)
 
 set(DS_PROTO_OUT ${CMAKE_CURRENT_BINARY_DIR}/generated)
 file(MAKE_DIRECTORY ${DS_PROTO_OUT})
 add_library(ds_proto proto/scheduler.proto)
 target_link_libraries(ds_proto PUBLIC protobuf::libprotobuf gRPC::grpc++)
-target_include_directories(ds_proto PUBLIC ${DS_PROTO_OUT})
+# CMake's FindProtobuf writes into a proto/ subfolder; protobuf's own config doesn't.
+target_include_directories(ds_proto PUBLIC ${DS_PROTO_OUT} ${DS_PROTO_OUT}/proto)
 protobuf_generate(TARGET ds_proto
   IMPORT_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/proto
   PROTOC_OUT_DIR ${DS_PROTO_OUT})

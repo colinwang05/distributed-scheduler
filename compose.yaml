@@ -1,0 +1,42 @@
+# A local cluster: one scheduler and three workers, each in its own container.
+#
+#   docker compose up --build -d
+#   docker compose exec scheduler ds_client submit --type=sleep --params=2000 --wait
+#   docker compose kill worker-2          # simulate a crash
+#   docker compose logs -f
+#   docker compose down
+#
+# Each worker is its own service, not replicas of one: a worker tells the
+# scheduler the address to reach it at, so it needs a name only it answers to.
+# To add a worker, copy a worker block and change the three names.
+
+x-worker: &worker
+  image: ds
+  build: .
+  init: true  # so `docker compose stop` (SIGTERM) ends the process at once
+  depends_on: [scheduler]
+
+services:
+  scheduler:
+    image: ds
+    build: .
+    init: true
+    command: ds_scheduler --port=5000
+    # So a ds_client on the host can reach it too, at 127.0.0.1:5050. Not 5000,
+    # which macOS's AirPlay Receiver usually holds.
+    ports: ["${DS_PORT:-5050}:5000"]
+
+  worker-1:
+    <<: *worker
+    command: ds_worker --id=worker-1 --advertise-host=worker-1 --port=6000
+             --scheduler=scheduler:5000 --cores=2 --memory=2000
+
+  worker-2:
+    <<: *worker
+    command: ds_worker --id=worker-2 --advertise-host=worker-2 --port=6000
+             --scheduler=scheduler:5000 --cores=2 --memory=2000
+
+  worker-3:
+    <<: *worker
+    command: ds_worker --id=worker-3 --advertise-host=worker-3 --port=6000
+             --scheduler=scheduler:5000 --cores=2 --memory=2000

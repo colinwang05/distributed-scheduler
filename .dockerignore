@@ -1,0 +1,7 @@
+build*/
+.cache/
+.git/
+compile_commands.json
+.DS_Store
+CLAUDE.md
+benchmarks/
