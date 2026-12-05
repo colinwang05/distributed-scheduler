@@ -1,54 +1,104 @@
 # Distributed Job Scheduler
 
-A C++20 distributed job scheduler inspired by Google's Borg.
+A small distributed job scheduler in C++20, loosely inspired by Google's Borg.
 
-**Status:** MVP with real workloads. A scheduler, workers and a client run as separate processes
-over gRPC, natively or as a Docker Compose cluster. Workers cancel jobs that pass their time limit, that the scheduler
-gave to someone else, or when they lose contact with the scheduler. There are
-four built-in job types.
+I didn't want to rebuild Borg or Kubernetes. The goal was something small enough
+to understand end to end, but real enough that the hard parts show up:
+concurrency, deciding what "done" means when machines fail, and proving any of
+it works with tests and benchmarks instead of hoping.
 
-## Layout
+Right now there's a scheduler, any number of workers and a command-line client,
+all separate processes talking over gRPC. You can run them natively or as a
+Docker Compose cluster, and then kill containers to watch it recover.
 
-| Path | Contents |
+## How it works
+
+There are three kinds of process:
+
+| Process | Job |
 |---|---|
-| `proto/scheduler.proto` | gRPC interface, compiled into the `ds_proto` library |
-| `include/ds/` | Headers. Behaviour is specified in their comments |
-| `src/` | Core logic (`ds_core`) and networking (`ds_net`) |
-| `apps/` | Scheduler, worker and client entry points |
-| `tests/` | GoogleTest suite |
-| `benchmarks/` | Google Benchmark suite, results and how to rerun them |
-| `Dockerfile`, `compose.yaml` | Image with all three apps; a 1 scheduler, 3 worker cluster |
-| `scripts/cluster_test.sh` | Failure tests against the Docker cluster |
+| `ds_client` | Submits jobs and checks on them |
+| `ds_scheduler` | Queues jobs, tracks what each worker has free, decides where things run, notices when workers die |
+| `ds_worker` | Registers with the scheduler, heartbeats every second, runs jobs on a thread pool, reports back |
 
-## Build and test
+A job's life looks like this:
 
-Needs CMake, GoogleTest and gRPC:
+1. A worker registers, then sends a heartbeat about once a second.
+2. The client submits a job and gets back an id.
+3. The scheduler's loop finds a worker with enough CPU and memory, reserves it,
+   and sends the job over.
+4. The worker says it has started, runs the job, and reports the result.
+5. The client polls until the job has `SUCCEEDED` or `FAILED`.
+
+All the scheduling decisions live in one class, `SchedulerCore`, which has no
+networking or threads of its own. That made it possible to test the logic with
+a fake clock, without spinning up servers.
+
+### What happens when things break
+
+The one thing I wanted to get right: **each job ends up with exactly one
+accepted result**. That's different from running exactly once. A job might
+run twice (say a worker goes quiet, the job gets moved, then the old worker
+wakes up and finishes it anyway), but only one result counts. So jobs have to
+be safe to rerun.
+
+| What goes wrong | What the scheduler does |
+|---|---|
+| The job itself fails | Retries it, up to the job's `max_retries` |
+| The job runs past its time limit | The worker cancels it and reports a failure, which counts as a retry |
+| A worker goes silent for 5s | Moves its jobs elsewhere. If a job loses 3 workers this way, it's marked failed, on the theory that it's probably what's killing them |
+| A worker comes back after being written off | It's told it's unknown, cancels what it was doing, and registers again. Anything it reports late is ignored |
+| Sending a job to a worker fails | Puts the job back in the queue, without using up a retry |
+
+Workers also look after themselves: if a worker can't reach the scheduler for
+4 seconds, it assumes its jobs have been given to someone else and stops them.
+
+### Scheduling
+
+- Jobs go in FIFO order, or by priority (higher first, oldest first among
+  equals).
+- Placement is either least-loaded (spread jobs out) or bin-packing (fill one
+  machine before using the next).
+- If a job doesn't fit anywhere right now, it's skipped and the next one gets a
+  chance. After 30 seconds of waiting, it blocks the queue so it can't starve
+  forever.
+- A job too big for every worker is rejected up front.
+- Resource limits are just bookkeeping. Nothing stops a job from using more
+  than it asked for.
+
+## Building it
+
+You'll need CMake, gRPC and GoogleTest (Google Benchmark is optional). On a Mac:
 
 ```bash
 brew install cmake googletest grpc pkg-config google-benchmark
 ```
 
-Use Xcode's toolchain, not older Command Line Tools. Older tools build, but
-warn that the Homebrew libraries target a newer macOS:
+Use Xcode's toolchain rather than an old Command Line Tools install. The older
+one still works, but prints a wall of linker warnings because the Homebrew
+libraries target a newer macOS:
 
 ```bash
 sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 ```
 
-The generated code lands in `build/generated/` and is included as
-`"scheduler.pb.h"` and `"scheduler.grpc.pb.h"`.
+Then build and run the tests:
 
 ```bash
 cmake -S . -B build && cmake --build build -j && ctest --test-dir build --output-on-failure
 ```
 
-## Run a cluster
+The gRPC code is generated into `build/generated/`.
 
-Each command in its own terminal, from the project root:
+## Running a cluster locally
+
+Open a few terminals in the project root. Start the scheduler:
 
 ```bash
 ./build/ds_scheduler --port=5000
 ```
+
+Then two workers:
 
 ```bash
 ./build/ds_worker --id=a --cores=4 --memory=8000
@@ -58,32 +108,40 @@ Each command in its own terminal, from the project root:
 ./build/ds_worker --id=b --cores=4 --memory=8000
 ```
 
+And submit something:
+
 ```bash
 ./build/ds_client submit --type=sleep --params=2000 --cores=2 --wait
 ```
 
-Stop the worker running the job with Ctrl+C, and after the 5s lease the job
-finishes on the other worker. `ds_client` with no arguments prints its options.
+A fun thing to try: hit Ctrl+C on whichever worker picked up the job. About 5
+seconds later the scheduler gives up on it and the job finishes on the other
+one. Run `ds_client` with no arguments to see all its options.
 
-| Scheduler flag | Default |
+Scheduler flags:
+
+| Flag | Default |
 |---|---|
 | `--port` | 5000 |
-| `--queue` | `fifo` or `priority` |
-| `--placement` | `least-loaded` or `bin-packing` |
+| `--queue` | `fifo` (or `priority`) |
+| `--placement` | `least-loaded` (or `bin-packing`) |
 | `--lease-ms`, `--starvation-ms`, `--max-worker-losses`, `--loop-ms` | 5000, 30000, 3, 50 |
 
-| Worker flag | Default |
+Worker flags:
+
+| Flag | Default |
 |---|---|
 | `--id` | required |
-| `--cores`, `--memory` | all CPU cores, 8000 |
+| `--cores`, `--memory` | every CPU core, 8000 MB |
 | `--scheduler` | `127.0.0.1:5000` |
 | `--port`, `--advertise-host` | any free port, `127.0.0.1` |
 | `--heartbeat-ms` | 1000 |
 
-## Run a cluster in Docker
+## Running it in Docker
 
-`compose.yaml` runs one scheduler and three workers (2 cores, 2000 MB each),
-each in its own container, built from one Ubuntu 24.04 image:
+Running everything on one laptop is fine for poking around, but it doesn't
+feel like a real cluster. `compose.yaml` gives you one scheduler and three
+workers (2 cores and 2000 MB each), each in its own container:
 
 ```bash
 docker compose up --build -d
@@ -93,61 +151,72 @@ docker compose up --build -d
 docker compose exec scheduler ds_client submit --type=sort --params=n=1000000 --cores=2 --wait
 ```
 
-The scheduler is also published on the host at port 5050 (5000 is usually
-taken by macOS's AirPlay Receiver; set `DS_PORT` to change it):
+The scheduler is also exposed on the host at port 5050, so a native client
+works too. I didn't use 5000 because macOS's AirPlay Receiver sits on it. Set
+`DS_PORT` if 5050 is taken as well.
 
 ```bash
 ./build/ds_client submit --scheduler=127.0.0.1:5050 --type=sleep --params=2000 --wait
 ```
 
-Make failures by hand:
+This is where it gets fun, since you can break things on purpose:
 
-| Command | Simulates | Expected |
+| Try this | It's like | What you should see |
 |---|---|---|
-| `docker compose kill worker-2` | A crash | After the 5s lease its jobs move to another worker, counting one worker loss |
-| `docker compose pause worker-2`, later `unpause` | A frozen machine or a network partition | As a crash; on waking, the worker is told it is unknown, cancels its jobs (or has its late results refused as stale) and registers again |
-| `docker compose restart scheduler` | Scheduler restart | Workers register again; earlier jobs are gone, since state is in memory |
-| `docker compose start worker-2` | A replacement machine | It registers and takes new jobs |
+| `docker compose kill worker-2` | A machine crashing | After 5 seconds its jobs move to another worker |
+| `docker compose pause worker-2`, then `unpause` | A machine freezing, or a network partition | Same as a crash. When it wakes up it's told it was forgotten, drops its stale work and registers again |
+| `docker compose restart scheduler` | The scheduler restarting | Workers re-register with the new one. Old jobs are gone, since state only lives in memory |
+| `docker compose start worker-2` | Adding a replacement machine | It registers and starts taking jobs |
 
-`scripts/cluster_test.sh` runs all of these and checks the outcomes, then takes
-the cluster down. It takes about a minute.
+`scripts/cluster_test.sh` does all of the above automatically and checks the
+results. It takes about a minute and tears the cluster down afterwards.
 
 ```bash
 scripts/cluster_test.sh
 ```
 
-Each worker is its own service rather than a replica of one, since it needs a
-name only it answers to (`--advertise-host`). To add one, copy a worker block
-in `compose.yaml`. `docker build --target test .` runs the test suite on Linux.
+One thing that tripped me up: each worker has to tell the scheduler an address
+that reaches *it*, not just any worker. That's why the workers are three
+separate services rather than three replicas of one. To add another, copy a
+worker block in `compose.yaml`.
+
+You can also run the whole test suite on Linux with
+`docker build --target test .`.
 
 ## Job types
 
-| `--type` | `--params` | Result |
+Jobs are built-in task types, not arbitrary binaries:
+
+| `--type` | `--params` | What you get back |
 |---|---|---|
 | `sleep` | milliseconds, e.g. `500` | how long it slept |
-| `matrix-multiply` | `n=512,seed=7`, `n` up to 2048 | checksum of the product |
-| `sort` | `n=1000000,seed=7`, `n` up to 10000000 | checksum of the sorted numbers, order verified |
-| `monte-carlo` | `samples=1000000,seed=7`, up to 1000000000 | estimate of pi |
+| `matrix-multiply` | `n=512,seed=7` (n up to 2048) | a checksum of the product |
+| `sort` | `n=1000000,seed=7` (n up to 10 million) | a checksum of the sorted numbers, after checking the order |
+| `monte-carlo` | `samples=1000000,seed=7` (up to 1 billion) | an estimate of pi |
 
-`seed` is optional and defaults to 0. A result depends only on the params, not
-on the number of cores or the worker, so a rerun gives the same answer.
+`seed` is optional and defaults to 0.
 
-## Testing a concurrent system
+Results depend only on the params. The core count, the worker and even the
+compiler don't matter: the Monte Carlo estimate is the same from clang on macOS
+as from GCC on Linux. That matters more than it sounds. If a job gets retried
+on a different machine, you want to get the same answer back.
 
-Thread interleaving is not deterministic, so the suite is split by what each
-layer can promise.
+## Testing
 
-| ctest label | Determinism | What it checks |
+Testing concurrent code is awkward because thread timing changes on every run.
+I ended up splitting the tests by how much each kind can actually promise:
+
+| ctest label | How deterministic | What it checks |
 |---|---|---|
-| `unit` | Full | Exact decisions, using a manual clock and fixed tie-breaks |
-| `simulation` | Full, per seed | Invariants after every step of random event sequences |
-| `concurrency` | Interleaving varies | Only properties true under every interleaving |
-| `e2e` | Real time and network | A real scheduler and workers in one process, over localhost; and a real worker against a fake scheduler |
+| `unit` | Fully | Exact scheduling decisions, using a fake clock and fixed tie-breaks |
+| `simulation` | Fully, given the seed | Invariants after every step of random event sequences |
+| `concurrency` | Not at all | Only things that hold no matter how threads interleave |
+| `e2e` | Real network, real time | A real scheduler and workers over localhost, plus a real worker against a fake scheduler |
 
-Run one layer with `ctest --test-dir build -L unit`.
+Run one group with `ctest --test-dir build -L unit`.
 
-A concurrency test that passes once proves little. Repeat it, and run it under
-ThreadSanitizer:
+A concurrency test passing once doesn't tell you much, so I run them a few
+hundred times in a row and under ThreadSanitizer:
 
 ```bash
 ctest --test-dir build -L concurrency --repeat until-fail:100
@@ -157,14 +226,57 @@ ctest --test-dir build -L concurrency --repeat until-fail:100
 cmake -S . -B build-tsan -DDS_SANITIZER=thread && cmake --build build-tsan -j && ctest --test-dir build-tsan --output-on-failure
 ```
 
-Even then, passing tests do not prove the absence of races.
+Even that doesn't prove there are no races. It just makes them a lot less
+likely to be hiding.
 
-## Implementation order
+## Benchmarks
 
-1. ~~Core: `job_queue.cc`, `placement.cc`, `scheduler_core.cc`, `thread_pool.cc`~~
-2. ~~MVP: gRPC wiring and the three apps, with end-to-end tests~~
-3. ~~Worker failure handling: cancellation, contact loss, chunk errors~~
-4. ~~Real workloads: matrix multiply, sort, Monte Carlo~~
-5. ~~Work stealing, with thread pool benchmarks (see `benchmarks/README.md`)~~
-6. ~~Docker Compose cluster, with failure tests by killing containers~~
-7. Cluster benchmarks
+The worker's thread pool started as a single shared queue. I later switched it
+to work stealing (one queue per thread, idle threads take from busy ones) and
+benchmarked both before and after. The full results are in
+[`benchmarks/README.md`](benchmarks/README.md), but the short version:
+
+- With lots of tiny tasks spawned from inside the pool, work stealing is 2-9x
+  faster. The shared queue actually got *slower* with more threads, since every
+  thread fought over the same lock.
+- For the real jobs this project runs, it makes no difference. They're coarse
+  enough that queueing overhead doesn't matter.
+- Waking an idle pool got a bit slower (about 3µs to 5.8µs). I know why, and
+  it's on the list.
+
+## Known limitations
+
+- Scheduler state is in memory, so restarting the scheduler loses every job.
+- Cancellation is cooperative. A job that never checks its cancel flag can't be
+  stopped.
+- There's no delay between retries, and no history of why earlier attempts
+  failed.
+- Finished jobs are never cleaned up, so the scheduler's memory grows over
+  time.
+- The scheduler sends jobs to workers one at a time, so a slow worker holds up
+  the others.
+
+## Layout
+
+| Path | What's in it |
+|---|---|
+| `proto/scheduler.proto` | The gRPC interface |
+| `include/ds/` | Headers. The comments spell out how each piece should behave |
+| `src/` | Core logic (`ds_core`, no networking) and networking (`ds_net`) |
+| `apps/` | Entry points for the three programs, mostly just flag parsing |
+| `tests/` | GoogleTest suite |
+| `benchmarks/` | Google Benchmark suite and results |
+| `Dockerfile`, `compose.yaml` | The Docker image and the 3-worker cluster |
+| `scripts/cluster_test.sh` | Failure tests against the Docker cluster |
+
+## Progress
+
+- [x] Core: job queue, placement, scheduler logic, thread pool
+- [x] MVP: gRPC wiring, the three programs, end-to-end tests
+- [x] Worker failure handling: cancellation, lost contact, crashing jobs
+- [x] Real workloads: matrix multiply, sort, Monte Carlo
+- [x] Work-stealing thread pool, with benchmarks
+- [x] Docker Compose cluster, with failure tests
+- [ ] Cluster benchmarks: throughput, latency, recovery time, scaling
+- [ ] Maybe: persist scheduler state in a Raft-backed store so it survives
+      restarts
