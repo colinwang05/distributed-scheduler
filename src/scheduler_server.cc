@@ -114,7 +114,15 @@ void SchedulerServer::stop() {
     stopped_ = true;
   }
   loop_cv_.notify_all();
-  if (loop_thread_.joinable()) loop_thread_.join();
+  if (loop_thread_.joinable()) loop_thread_.join();  // so no new sends start
+  {
+    std::lock_guard lock(senders_mutex_);
+    senders_stopping_ = true;
+    for (auto& [id, box] : outboxes_) box->ready.notify_all();
+  }
+  // Without the lock: a sender takes it again after its call. Nothing adds to
+  // outboxes_ any more, so iterating is safe. Each call has a deadline.
+  for (auto& [id, box] : outboxes_) box->thread.join();
   if (server_) server_->Shutdown(std::chrono::system_clock::now() + std::chrono::seconds(1));
 }
 
@@ -141,6 +149,32 @@ void SchedulerServer::loop() {
 }
 
 void SchedulerServer::send_assignment(const Assignment& assignment) {
+  std::lock_guard lock(senders_mutex_);
+  if (senders_stopping_) return;
+  std::unique_ptr<Outbox>& box = outboxes_[assignment.worker_id];
+  if (!box) {
+    box = std::make_unique<Outbox>();
+    box->thread = std::thread([this, id = assignment.worker_id] { sender_loop(id); });
+  }
+  box->queue.push_back(assignment);
+  box->ready.notify_one();
+}
+
+void SchedulerServer::sender_loop(const WorkerId& worker) {
+  std::unique_lock lock(senders_mutex_);
+  Outbox& box = *outboxes_.at(worker);  // never erased, so this stays valid
+  for (;;) {
+    box.ready.wait(lock, [&] { return senders_stopping_ || !box.queue.empty(); });
+    if (senders_stopping_) return;
+    const Assignment assignment = std::move(box.queue.front());
+    box.queue.pop_front();
+    lock.unlock();  // never hold a lock across a network call
+    deliver(assignment);
+    lock.lock();
+  }
+}
+
+void SchedulerServer::deliver(const Assignment& assignment) {
   bool delivered = false;
   if (const auto stub = stub_for(assignment.worker_id)) {
     v1::AssignJobRequest request;

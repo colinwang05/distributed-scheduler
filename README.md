@@ -231,10 +231,36 @@ likely to be hiding.
 
 ## Benchmarks
 
+There are three Google Benchmark suites: the scheduler core on its own, a real
+cluster over localhost gRPC, and the worker's thread pool. Full tables and
+how to rerun them are in [`benchmarks/README.md`](benchmarks/README.md). The
+highlights, on an M2 Max:
+
+| What | Result |
+|---|---|
+| Throughput, zero-length jobs | About 6,200 jobs a second on 8 workers, growing with the cluster |
+| Submit to assignment, idle cluster | 0.13 ms p50, 0.16 ms p99 |
+| Submit to assignment, steady load under capacity | p99 under 2 ms |
+| Core utilization, mixed job sizes | About 92%, within 8% of the best possible |
+| Recovery from a dead worker | The lease (5s by default) plus at most 50ms |
+| Scheduler core alone | About 1M job lifecycles a second on one thread, 300k under contention |
+
+The most useful thing the benchmarks did was find a weakness. The scheduler
+used to send assignments to workers one at a time from its main loop, so a
+single worker that was 5ms slow to answer cut the whole cluster's throughput
+by 8x, and throughput stopped at about 4,500 jobs a second however many
+workers there were. Now each worker gets its own sender thread. A slow worker
+no longer delays anyone else (healthy workers' p99 went from 735ms to 33ms in
+that test), and throughput scales with the cluster again.
+
+I first tried gRPC's async API, which needs no extra threads, but
+ThreadSanitizer can't see inside the gRPC library and flagged every call as a
+race. I'd rather keep TSan useful than suppress it, so it's a thread per
+worker.
+
 The worker's thread pool started as a single shared queue. I later switched it
 to work stealing (one queue per thread, idle threads take from busy ones) and
-benchmarked both before and after. The full results are in
-[`benchmarks/README.md`](benchmarks/README.md), but the short version:
+benchmarked both:
 
 - With lots of tiny tasks spawned from inside the pool, work stealing is 2-9x
   faster. The shared queue actually got *slower* with more threads, since every
@@ -253,8 +279,11 @@ benchmarked both before and after. The full results are in
   failed.
 - Finished jobs are never cleaned up, so the scheduler's memory grows over
   time.
-- The scheduler sends jobs to workers one at a time, so a slow worker holds up
-  the others.
+- The scheduler keeps one sender thread for every worker that ever
+  registered, even dead ones. Fine for tens of workers, wasteful for
+  thousands.
+- Every scheduling pass retries every waiting job, so a long queue makes each
+  pass slower (about 1ms with 10,000 jobs waiting).
 
 ## Layout
 
@@ -265,7 +294,7 @@ benchmarked both before and after. The full results are in
 | `src/` | Core logic (`ds_core`, no networking) and networking (`ds_net`) |
 | `apps/` | Entry points for the three programs, mostly just flag parsing |
 | `tests/` | GoogleTest suite |
-| `benchmarks/` | Google Benchmark suite and results |
+| `benchmarks/` | Google Benchmark suites (pool, core, cluster) and results |
 | `Dockerfile`, `compose.yaml` | The Docker image and the 3-worker cluster |
 | `scripts/cluster_test.sh` | Failure tests against the Docker cluster |
 
@@ -277,6 +306,8 @@ benchmarked both before and after. The full results are in
 - [x] Real workloads: matrix multiply, sort, Monte Carlo
 - [x] Work-stealing thread pool, with benchmarks
 - [x] Docker Compose cluster, with failure tests
-- [ ] Cluster benchmarks: throughput, latency, recovery time, scaling
+- [x] Benchmarks: throughput, latency, utilization, recovery time, lock
+      contention, scaling
+- [x] Send assignments concurrently, so one slow worker can't stall the rest
 - [ ] Maybe: persist scheduler state in a Raft-backed store so it survives
       restarts

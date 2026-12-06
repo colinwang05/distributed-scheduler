@@ -44,7 +44,7 @@ class Cluster : public ::testing::Test {
     config.listen_address = "127.0.0.1:0";
     config.core.lease_duration = 500ms;
     config.loop_interval = 10ms;
-    config.rpc_timeout = 500ms;
+    config.rpc_timeout = scheduler_rpc_timeout_;
     scheduler_ = std::make_unique<SchedulerServer>(config);
     address_ = "127.0.0.1:" + std::to_string(scheduler_->start());
     client_ = std::make_unique<SchedulerClient>(address_);
@@ -55,7 +55,8 @@ class Cluster : public ::testing::Test {
     scheduler_->stop();
   }
 
-  Worker& add_worker(const std::string& id, std::uint32_t cores = 4) {
+  Worker& add_worker(const std::string& id, std::uint32_t cores = 4,
+                     std::function<JobRun(const JobSpec&)> make_job = nullptr) {
     WorkerConfig config;
     config.id = id;
     config.capacity = {cores, 8000};
@@ -64,6 +65,7 @@ class Cluster : public ::testing::Test {
     config.heartbeat_interval = 50ms;
     config.rpc_timeout = 500ms;
     config.report_retry_delay = 20ms;
+    config.make_job = std::move(make_job);
     workers_.push_back(std::make_unique<Worker>(config));
     Worker& worker = *workers_.back();
     worker.start();
@@ -94,6 +96,7 @@ class Cluster : public ::testing::Test {
     return wait_for(id, [](const JobStatus& s) { return is_final(s.state); });
   }
 
+  Duration scheduler_rpc_timeout_ = 500ms;  // for AssignJob; set before SetUp
   std::unique_ptr<SchedulerServer> scheduler_;
   std::string address_;
   std::unique_ptr<SchedulerClient> client_;
@@ -220,6 +223,43 @@ TEST_F(Cluster, UnknownJobHasNoStatus) {
 TEST(Client, ThrowsWhenSchedulerIsUnreachable) {
   SchedulerClient client("127.0.0.1:1", 200ms);
   EXPECT_THROW(client.status(1), std::runtime_error);
+}
+
+// AssignJob may take far longer than usual, so a send that blocked the loop
+// would block it for the whole test.
+class PatientCluster : public Cluster {
+ protected:
+  PatientCluster() { scheduler_rpc_timeout_ = 60s; }
+};
+
+TEST_F(PatientCluster, SlowWorkerDoesNotDelayAssignmentsToOthers) {
+  // Worker a takes a job, then hangs inside AssignJob until released. Shared,
+  // so a handler still hanging after a failed assertion has them to use.
+  auto release = std::make_shared<test::Event>();
+  auto a_hanging = std::make_shared<std::atomic<bool>>(false);
+  struct ReleaseOnExit {
+    std::shared_ptr<test::Event> event;
+    ~ReleaseOnExit() { event->set(); }
+  } release_on_exit{release};
+  add_worker("a", 1, [release, a_hanging](const JobSpec& spec) {
+    *a_hanging = true;
+    release->wait(std::chrono::seconds(30));
+    return make_job(spec);
+  });
+  add_worker("b", 1);
+
+  // Ties go to the smallest id, so the first job goes to a.
+  const JobId first = submit(JobType::kSleep, "0");
+  ASSERT_TRUE(wait_until([&] { return a_hanging->load(); }));
+
+  // a's only core is reserved, so this one goes to b, and must get there
+  // while a's AssignJob is still unanswered.
+  const JobStatus second = wait_until_final(submit(JobType::kSleep, "0"));
+  EXPECT_EQ(second.state, JobState::kSucceeded);
+  EXPECT_EQ(second.worker, "b");
+
+  release->set();
+  EXPECT_EQ(wait_until_final(first).state, JobState::kSucceeded);
 }
 
 }  // namespace

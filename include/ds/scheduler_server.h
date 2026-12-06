@@ -1,6 +1,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -25,6 +26,16 @@ struct SchedulerServerConfig {
 // The scheduler process: a gRPC server in front of SchedulerCore, plus one
 // loop thread that expires leases, enforces time limits, places jobs and sends
 // AssignJob to workers.
+//
+// The loop doesn't send AssignJob itself. It hands each assignment to the
+// worker's own sender thread and moves on, so a worker that is slow to answer
+// delays only its own jobs, never another worker's. A worker's assignments are
+// sent in order, one at a time.
+//
+// Why not gRPC's async callback API: its hand-offs happen inside the gRPC
+// library, which ThreadSanitizer can't see into, so every call is reported as
+// a race. Blocking calls on our own threads keep the TSan runs meaningful. The
+// cost is one mostly idle thread per worker ever registered.
 class SchedulerServer {
  public:
   explicit SchedulerServer(SchedulerServerConfig config);
@@ -36,7 +47,9 @@ class SchedulerServer {
   // Starts serving and the loop. Returns the port. Throws std::runtime_error.
   int start();
   void wait();  // blocks until stop()
-  void stop();  // safe to call twice
+  // Safe to call twice. Waits for AssignJob calls in flight, at most
+  // rpc_timeout. Assignments not yet sent are dropped.
+  void stop();
 
   SchedulerCore& core() { return core_; }
 
@@ -45,7 +58,10 @@ class SchedulerServer {
 
   void loop();
   void wake_loop();  // run the next pass now, e.g. after a submit
+  // Queues the assignment for its worker's sender thread; doesn't wait.
   void send_assignment(const Assignment& assignment);
+  void sender_loop(const WorkerId& worker);
+  void deliver(const Assignment& assignment);  // blocks for at most rpc_timeout
   void set_worker_address(const WorkerId& id, const std::string& address);
   std::shared_ptr<v1::Worker::Stub> stub_for(const WorkerId& id);
 
@@ -63,6 +79,16 @@ class SchedulerServer {
   bool stopped_ = false;
   bool wake_ = false;
   std::thread loop_thread_;
+
+  // Each sender thread waits on its outbox's condition variable.
+  struct Outbox {
+    std::deque<Assignment> queue;
+    std::condition_variable ready;
+    std::thread thread;
+  };
+  std::mutex senders_mutex_;  // guards outboxes_ and senders_stopping_
+  std::map<WorkerId, std::unique_ptr<Outbox>> outboxes_;
+  bool senders_stopping_ = false;
 };
 
 }  // namespace ds
